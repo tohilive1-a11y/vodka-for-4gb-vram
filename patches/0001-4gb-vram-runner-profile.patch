@@ -226,7 +226,7 @@ index af29782..71e48f8 100644
  }
  
 diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
-index 7abbd66..9934fda 100644
+index 7abbd66..fed077f 100644
 --- a/crates/larp-gpu/src/mips.rs
 +++ b/crates/larp-gpu/src/mips.rs
 @@ -2796,7 +2796,8 @@ impl Store {
@@ -262,6 +262,15 @@ index 7abbd66..9934fda 100644
  }
  
  /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+@@ -5122,7 +5136,7 @@ mod row_tests {
+ 
+ #[cfg(test)]
+ mod kept_limit_tests {
+-    use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, try_trim};
++    use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, kept_limit_for, try_trim};
+     use crate::cardmem::{Figures, compaction_threshold_for};
+ 
+     #[test]
 @@ -5204,6 +5218,9 @@ mod kept_limit_tests {
          assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
          assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
