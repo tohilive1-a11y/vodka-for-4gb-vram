@@ -1,0 +1,515 @@
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index b7b62bd..801af29 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -135,13 +135,19 @@ impl Figures {
+     }
+ 
+     /// Adapted from Testgithub-cpu's VODKA #1377. Keep the nearest band
+-    /// whole within the margin. Sustained overruns can reach level 4
+-    /// even without refusals (VGLALALA's vodka-rdna 9cd83d07).
++    /// whole within the margin on 6 GB+ cards. On 4 GB cards (budget below
++    /// [`FOUR_GB_UNDER`]), allow level 3 inside the margin so near textures
++    /// shed one mip before WDDM spills to DDR4 RAM. Sustained overruns can
++    /// reach level 4 even without refusals (VGLALALA's vodka-rdna 9cd83d07).
+     fn pressure_floor(&self) -> u32 {
+         if self.over_budget() {
+             MOST_PRESSURE
+         } else if self.budget != 0 && self.used > self.target() {
+-            CARD_OVER_MOST
++            if self.budget < FOUR_GB_UNDER {
++                CARD_OVER_FOUR_GB
++            } else {
++                CARD_OVER_MOST
++            }
+         } else {
+             0
+         }
+@@ -351,9 +357,11 @@ pub(crate) struct Sample {
+ }
+ 
+ pub(crate) const MOST_PRESSURE: u32 = 4;
+-/// The most the card past its target but within budget asks for (the
+-/// nearest band stays whole).
++/// The most the card past its target but within budget asks for on 6 GB+ cards
++/// (the nearest band stays whole). On 4 GB cards (`budget < FOUR_GB_UNDER`),
++/// allow level 3 within the margin so PCIe paging is avoided before hitting budget.
+ const CARD_OVER_MOST: u32 = 2;
++const CARD_OVER_FOUR_GB: u32 = 3;
+ const RAISE_FRAMES: u32 = 8;
+ const LOWER_FRAMES: u32 = 150;
+ const BOUNCE_FRAMES: u32 = 300;
+@@ -750,10 +758,18 @@ fn copy_placement_cap(budget: u64, upscaler: bool, reserve: Option<u64>) -> u64
+         Some(0) => return placement_cap(budget, upscaler),
+         Some(bytes) => bytes,
+         None if budget >= SHARE_UNDER => 0,
++        None if budget < FOUR_GB_UNDER => {
++            // On 4 GB cards (~3.4-3.7 GiB DXGI budget), fixed render targets,
++            // textures, RT BVH, DLSS and driver overhead leave very little room
++            // for optional shadow copies. Cap automatic placement at 20% (up to
++            // 512 MiB) so random-access textures stay resident instead of paging.
++            return (budget / 5).min(512 << 20);
++        }
+         None if upscaler => 768 << 20,
+         None => 512 << 20,
+     };
+-    (budget / 10 * 8).saturating_sub(room).max(budget / 2)
++    let floor = if reserve.is_some() && budget < FOUR_GB_UNDER { budget / 10 } else { budget / 2 };
++    (budget / 10 * 8).saturating_sub(room).max(floor)
+ }
+ 
+ /// Nonblocking recheck for the shadow owner. The caller owns the mode
+@@ -839,6 +855,23 @@ pub(crate) fn tight_budget() -> bool {
+     cached_tight_budget(&TIGHT, figures)
+ }
+ 
++/// Whether the card is a 4 GB-class GPU (budget below [`FOUR_GB_UNDER`]),
++/// overridable with `LARP_4GB_MODE=1` or `0`. Leaves 6 GB (~5,226 MiB) and
++/// 8 GB+ GPUs unchanged while tightening pools, caches, and copy placement.
++pub(crate) fn four_gb_mode() -> bool {
++    static ASKED: std::sync::LazyLock<Option<bool>> =
++        std::sync::LazyLock::new(|| match std::env::var("LARP_4GB_MODE").as_deref() {
++            Ok("1") => Some(true),
++            Ok("0") => Some(false),
++            _ => None,
++        });
++    static BY_BUDGET: OnceLock<bool> = OnceLock::new();
++    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
++        Some(&on) => on,
++        None => pressure_figures(figures()).is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < FOUR_GB_UNDER)),
++    })
++}
++
+ fn cached_tight_budget(cache: &OnceLock<bool>, sample: impl FnOnce() -> Option<Figures>) -> bool {
+     match cache.get() {
+         Some(&tight) => tight,
+@@ -851,6 +884,9 @@ fn cached_tight_budget(cache: &OnceLock<bool>, sample: impl FnOnce() -> Option<F
+ /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
+ /// size: a card of 10 GB has about 9.)
+ const SHARE_UNDER: u64 = 10 << 30;
++/// Budget cutoff for 4 GB-class GPUs (e.g. RTX 3050 4 GB laptop: ~3.4-3.7 GiB
++/// DXGI local budget). 6 GB laptops typically report ~5,226 MiB.
++pub(crate) const FOUR_GB_UNDER: u64 = 4_800 << 20;
+ 
+ // What was given up and what went past the target, since the last line.
+ const LOOKS: usize = 0;
+@@ -1111,7 +1147,14 @@ mod tests {
+                 assert_eq!(f.target(), budget - budget / 32);
+             }
+         }
+-        assert_eq!(copy_placement_cap(GIB, true, None), GIB / 2);
++        // 1 GiB is in the 4 GB tier: capped at 20% automatically.
++        assert_eq!(copy_placement_cap(GIB, true, None), GIB / 5);
++        // 4 GB laptop budgets (~3.4-3.6 GiB DXGI budget) stay at <= 512 MiB automatically,
++        // and explicit reserves may lower the cap down to 10%.
++        let laptop_4gb = 3450 << 20;
++        assert_eq!(copy_placement_cap(laptop_4gb, true, None), 512 << 20);
++        assert_eq!(copy_placement_cap(laptop_4gb, false, None), 512 << 20);
++        assert_eq!(copy_placement_cap(laptop_4gb, true, Some(u64::MAX)), laptop_4gb / 10);
+     }
+ 
+     #[test]
+@@ -1310,6 +1353,10 @@ mod tests {
+             }
+         }
+         assert_eq!(Figures { budget: 0, system: 0, used: GIB }.pressure_floor(), 0);
++        let four_gb = Figures { budget: 3450 << 20, system: 3450 << 20, used: 0 };
++        assert_eq!(Figures { used: four_gb.target(), ..four_gb }.pressure_floor(), 0);
++        assert_eq!(Figures { used: four_gb.target() + 1, ..four_gb }.pressure_floor(), CARD_OVER_FOUR_GB);
++        assert_eq!(Figures { used: four_gb.budget + 1, ..four_gb }.pressure_floor(), MOST_PRESSURE);
+     }
+ 
+     #[test]
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 9b57c63..237145f 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -4974,16 +4974,18 @@ const SCRATCH_FIRST: u64 = 256 << 10;
+ /// so idle `Pool::Bind` scratch never bloats VRAM).
+ const SPARE_MOST: u64 = 64 << 20;
+ const SPARE_MOST_TIGHT: u64 = 32 << 20;
++const SPARE_MOST_FOUR_GB: u64 = 12 << 20;
+ 
+ /// Initial slab size for `HostList::card_constants` (`256 KiB`), avoiding a
+ /// permanent 1 MiB per-list allocation for lists with a few constant copies.
+ const CARD_CONST_FIRST: u64 = 256 << 10;
+ /// Overflow slab size for `HostList::card_constants` (`1 MiB`).
+ const CARD_CONST_FULL: u64 = 1 << 20;
+-/// Global spare VRAM cap for pooled `card_constants` slabs (`32 MiB`).
++/// Global spare VRAM cap for pooled `card_constants` slabs (`32 MiB`, `8 MiB` in 4 GB mode).
+ /// Excess slabs returned on `HostList::reset()` / `Drop` are released outside
+ /// the pool lock instead of hoarded.
+ const CARD_CONST_SPARE_MOST: u64 = 32 << 20;
++const CARD_CONST_SPARE_MOST_FOUR_GB: u64 = 8 << 20;
+ 
+ /// Global spare pool for `card_constants` device-local `Pool::Bind` slabs,
+ /// mirroring [`Spare`] with a tight [`CARD_CONST_SPARE_MOST`] VRAM cap.
+@@ -4991,6 +4993,7 @@ struct CardConstPool<T> {
+     first: Vec<T>,
+     full: Vec<T>,
+     bytes: u64,
++    cap: u64,
+     min_unused: [usize; 2],
+     window_frame: u64,
+     last_alloc_frame: u64,
+@@ -5002,6 +5005,7 @@ impl<T> CardConstPool<T> {
+             first: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FIRST) as usize),
+             full: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FULL) as usize),
+             bytes: 0,
++            cap: CARD_CONST_SPARE_MOST,
+             min_unused: [0; 2],
+             window_frame: 0,
+             last_alloc_frame: 0,
+@@ -5021,12 +5025,12 @@ impl<T> CardConstPool<T> {
+         Some(slab)
+     }
+ 
+-    /// Admits returned slabs up to [`CARD_CONST_SPARE_MOST`]. Excess slabs
++    /// Admits returned slabs up to `self.cap`. Excess slabs
+     /// remain in `slabs` so the caller drops their COM resources outside the lock.
+     fn give(&mut self, slabs: &mut Vec<(T, u64)>) {
+         let kept = slabs.extract_if(.., |&mut (_, size)| {
+             if !matches!(size, CARD_CONST_FIRST | CARD_CONST_FULL)
+-                || size > CARD_CONST_SPARE_MOST - self.bytes
++                || size > self.cap.saturating_sub(self.bytes)
+             {
+                 return false;
+             }
+@@ -5073,7 +5077,13 @@ fn return_card_constants(record: &Recording) {
+         std::mem::take(&mut active.slabs)
+     });
+     if !slabs.is_empty() {
++        let cap = if crate::cardmem::four_gb_mode() {
++            CARD_CONST_SPARE_MOST_FOUR_GB
++        } else {
++            CARD_CONST_SPARE_MOST
++        };
+         let mut pool = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
++        pool.cap = cap;
+         pool.give(&mut slabs);
+         CARD_CONST_SPARE_BYTES.store(pool.bytes, Ordering::Relaxed);
+     }
+@@ -5478,7 +5488,13 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+ /// without the pool.
+ fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
+     if !chunks.is_empty() {
+-        let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
++        let cap = if crate::cardmem::four_gb_mode() {
++            SPARE_MOST_FOUR_GB
++        } else if crate::cardmem::tight_budget() {
++            SPARE_MOST_TIGHT
++        } else {
++            SPARE_MOST
++        };
+         SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
+         give_chunks_to(chunks, &SPARE, &ALIVE);
+     }
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index af29782..71e48f8 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -375,7 +375,15 @@ static IDLE_INDIRECT_BYTES: [std::sync::atomic::AtomicU64; 2] =
+ fn idle_indirect_cap() -> u64 {
+     static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+     MB.get_or_init(|| std::env::var("LARP_IDLE_INDIRECT_CAP_MB").ok()?.trim().parse().ok())
+-        .unwrap_or_else(|| if crate::cardmem::tight_budget() { 16 } else { 32 })
++        .unwrap_or_else(|| {
++            if crate::cardmem::four_gb_mode() {
++                8
++            } else if crate::cardmem::tight_budget() {
++                16
++            } else {
++                32
++            }
++        })
+         .saturating_mul(1 << 20)
+ }
+ 
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 7abbd66..fed077f 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -2796,7 +2796,8 @@ impl Store {
+             self.trim_to_limit(frame);
+             return;
+         };
+-        self.limit = kept_limit(f.target(), kept_cap());
++        let under_pressure = crate::cardmem::pressure_level() > 0 || f.used > f.target();
++        self.limit = kept_limit_for(f.target(), kept_cap(), under_pressure);
+         self.trim_to_limit(frame);
+         let going: u64 = self.going.iter().map(|g| g.2).sum();
+         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+@@ -2862,8 +2863,21 @@ impl Store {
+ }
+ 
+ /// An explicit launch limit takes precedence over the target-based ceiling.
++#[cfg_attr(not(test), allow(dead_code))]
+ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
+-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
++    kept_limit_for(target, cap, false)
++}
++
++/// On 4 GB budgets (`target < FOUR_GB_UNDER`), drop the 128 MiB floor to 32 MiB
++/// when calm and 0 MiB under pressure so dead unreferenced mip chains never pin VRAM.
++fn kept_limit_for(target: u64, cap: Option<u64>, under_pressure: bool) -> u64 {
++    if let Some(explicit) = cap {
++        return explicit;
++    }
++    if target != 0 && (target < crate::cardmem::FOUR_GB_UNDER || crate::cardmem::four_gb_mode()) {
++        return if under_pressure { 0 } else { 32 << 20 };
++    }
++    (target / 24).clamp(128 << 20, 512 << 20)
+ }
+ 
+ /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+@@ -5122,7 +5136,7 @@ mod row_tests {
+ 
+ #[cfg(test)]
+ mod kept_limit_tests {
+-    use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, try_trim};
++    use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, kept_limit_for, try_trim};
+     use crate::cardmem::{Figures, compaction_threshold_for};
+ 
+     #[test]
+@@ -5204,6 +5218,9 @@ mod kept_limit_tests {
+         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
+         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
+         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
++        assert_eq!(kept_limit_for(3290 << 20, None, false), 32 << 20);
++        assert_eq!(kept_limit_for(3290 << 20, None, true), 0);
++        assert_eq!(kept_limit_for(3290 << 20, Some(64 << 20), true), 64 << 20);
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+index d031a05..fba8584 100644
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -93,6 +93,10 @@ fn fit(next: u64, size: u64, capacity: u64) -> Option<(u64, u64)> {
+     (end <= capacity).then_some((at, end))
+ }
+ 
++fn slack_limit() -> u64 {
++    if crate::cardmem::four_gb_mode() { 16 << 20 } else { SLACK }
++}
++
+ /// Whether one more heap may be made for a copy of `size` bytes, with
+ /// `live` bytes of copies alive and `kept` bytes of heaps kept.
+ fn may_grow(live: u64, kept: u64, size: u64, capacity: u64) -> bool {
+@@ -100,7 +104,7 @@ fn may_grow(live: u64, kept: u64, size: u64, capacity: u64) -> bool {
+         <= live
+             .saturating_add(size)
+             .saturating_mul(2)
+-            .saturating_add(SLACK)
++            .saturating_add(slack_limit())
+ }
+ 
+ const CLASSES: usize = (LARGEST / ALIGN) as usize;
+@@ -127,8 +131,16 @@ impl Kind {
+         if matches!(self, Self::Legacy | Self::Shared) {
+             return HEAP;
+         }
+-        let slots = if slack >= 128 << 20 { 2 } else if slack >= 64 << 20 { 4 } else { 8 };
+-        bytes * slots.min((2 << 20) / bytes)
++        let slots = if crate::cardmem::four_gb_mode() {
++            if slack >= 16 << 20 { 1 } else if slack >= 8 << 20 { 2 } else { 4 }
++        } else if slack >= 128 << 20 {
++            2
++        } else if slack >= 64 << 20 {
++            4
++        } else {
++            8
++        };
++        bytes * slots.min((2 << 20) / bytes).max(1)
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index 3b29929..7d084e2 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -442,6 +442,12 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
+     if physical >= (10 << 30) {
+         return 0;
+     }
++    if physical < crate::cardmem::FOUR_GB_UNDER || (process_budget != 0 && process_budget < crate::cardmem::FOUR_GB_UNDER) {
++        // Fixed non-streamed overhead (render targets, RT BVH, DLSS, driver)
++        // consumes most of a 4 GB card; leave ~70% for those pools while keeping
++        // at least 768 MiB for streamed categories.
++        return (avail * 3 / 10).max(768 << 20).min(avail) & !0xFFFF;
++    }
+     (avail / 2).min(3600 << 20) & !0xFFFF
+ }
+ 
+@@ -2616,6 +2622,9 @@ mod tests {
+         assert_eq!(auto_category_target(0, 16 << 30, 16 << 30, false), 0);
+         assert_eq!(auto_category_target(0, 0, 0, false), 0);
+         assert_eq!(auto_category_target(0, 8 << 30, 0, false), 0);
++        // 4 GB cards leave ~70% for fixed targets, BVH, DLSS and driver overhead.
++        assert_eq!(auto_category_target(0, 3450 * MIB, 4 << 30, false), ((3450 * MIB * 3 / 10) & !0xFFFF));
++        assert_eq!(auto_category_target(0, 2000 * MIB, 4 << 30, false), 768 * MIB);
+     }
+ 
+     #[test]
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 801189b..d1df40f 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -171,6 +171,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_KEEP_DRAWN_PIPELINES",
+     "LARP_KEEP_WORLD_LOAD",
+     "LARP_KEPT_MIPS_MB",
++    "LARP_4GB_MODE",
+     "LARP_QUAD_PREWARM",
+     "LARP_QUAD_VARIANT_WAIT",
+     "LARP_PIPELINE_WAIT_MS",
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 717d969..64e0fb8 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -712,10 +712,15 @@ fn transient_pool_enabled() -> bool {
+ }
+ 
+ fn transient_limit(tight: bool, pressure: u32, figures: Option<crate::cardmem::Figures>) -> u64 {
++    let four_gb = crate::cardmem::pressure_figures(figures)
++        .is_some_and(|f| f.budget < crate::cardmem::FOUR_GB_UNDER)
++        || crate::cardmem::four_gb_mode();
+     let near_target = crate::cardmem::pressure_figures(figures)
+         .is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target());
+     if pressure != 0 || near_target {
+         0
++    } else if four_gb {
++        4 << 20
+     } else if tight {
+         16 << 20
+     } else {
+@@ -4098,7 +4103,17 @@ fn compact_most(pressure: bool) -> usize {
+ }
+ 
+ fn rt_pressure(figures: Option<crate::cardmem::Figures>) -> bool {
+-    figures.is_some_and(|f| f.budget != 0 && f.used > f.target())
++    figures.is_some_and(|f| {
++        if f.budget == 0 {
++            return false;
++        }
++        let limit = if f.budget < crate::cardmem::FOUR_GB_UNDER || crate::cardmem::four_gb_mode() {
++            f.target().saturating_sub(256 << 20)
++        } else {
++            f.target()
++        };
++        f.used > limit
++    })
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -9044,6 +9059,10 @@ mod prebuilt_tests {
+         assert!(!rt_pressure(Some(f)));
+         f.used += 1;
+         assert!(rt_pressure(Some(f)));
++        let four_gb = crate::cardmem::Figures { budget: 3450 << 20, system: 3450 << 20, used: 0 };
++        assert_eq!(transient_limit(true, 0, Some(four_gb)), 4 << 20);
++        assert!(!rt_pressure(Some(crate::cardmem::Figures { used: four_gb.target() - (256 << 20), ..four_gb })));
++        assert!(rt_pressure(Some(crate::cardmem::Figures { used: four_gb.target() - (256 << 20) + 1, ..four_gb })));
+     }
+ 
+     #[test]
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 6c809c1..9672607 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -382,12 +382,18 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
+     (size / PIECE as u64 + 2) * 16
+ }
+ 
++const CARD_MOST_4GB: u64 = 256 << 20;
++
++fn card_most() -> u64 {
++    if crate::cardmem::four_gb_mode() { CARD_MOST_4GB } else { CARD_MOST }
++}
++
+ /// A buffer of `size` bytes in the card's memory for a title buffer's
+ /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
+ /// and below 1 GiB (the compare counts in 32 bits), and the
+ /// host has what it takes (`Host::card_ready`).
+ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
+-    let (least, most) = (CARD_LEAST, CARD_MOST);
++    let (least, most) = (CARD_LEAST, card_most());
+     if size < least || size >= 1 << 30 {
+         return None;
+     }
+@@ -396,7 +402,7 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
+         return None;
+     }
+     // Only while the card has room by the layer's budget
+-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
++    // (`crate::cardmem::may_place`), and `most` at most.
+     if !crate::cardmem::may_place(size) {
+         *spilled = true;
+         return None;
+@@ -415,7 +421,7 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
+ 
+ /// The most bytes of windows outside buffers whose copies are buffers in
+ /// the card's memory that the CPU maps (a GPU upload heap: write-combined
+-/// over the large BAR): 4,096 MB.
++/// over the large BAR): 4,096 MB (256 MB in 4 GB mode).
+ ///
+ /// Windows hold what draws and dispatches read from the title's own
+ /// allocator (root views, vertices, indices, views of memory): one run had
+@@ -436,6 +442,11 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
+ /// A window is mapped while the bytes are under this number and the card
+ /// has room by the layer's budget, as for title buffers (`card_for`).
+ const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
++const WINDOW_MAPPED_MOST_4GB: u64 = 256 << 20;
++
++fn window_mapped_most() -> u64 {
++    if crate::cardmem::four_gb_mode() { WINDOW_MAPPED_MOST_4GB } else { WINDOW_MAPPED_MOST }
++}
+ 
+ /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
+ /// windows left in the PC's memory for room, and declarations of shader
+@@ -499,7 +510,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
+ fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
+     let host = host()?;
+     let room = crate::cardmem::may_place(size);
+-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
++    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
+         if room {
+             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
+         }
+diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
+index ba42535..a241e83 100644
+--- a/crates/larp-gpu/src/texheap.rs
++++ b/crates/larp-gpu/src/texheap.rs
+@@ -99,6 +99,7 @@ fn allocator_flags() -> u32 {
+ // below 10 GiB while streaming (#871), even with ample room at startup.
+ const BLOCK: u64 = 64 << 20;
+ const BLOCK_COMPACT: u64 = 32 << 20;
++const BLOCK_ULTRA_COMPACT: u64 = 16 << 20;
+ const BLOCK_STREAMING: u64 = 128 << 20;
+ 
+ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
+@@ -109,6 +110,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
+         return mb << 20;
+     }
+     match crate::cardmem::pressure_figures(figures) {
++        Some(f) if f.budget < crate::cardmem::FOUR_GB_UNDER => BLOCK_ULTRA_COMPACT,
+         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
+             BLOCK_COMPACT
+         }
+@@ -314,7 +316,7 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
+ /// (LarpCity PR #5691: heap compaction.)
+ pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
+     compaction_wanted_with(heaps, taken, block, card_over, || {
+-        crate::cardmem::figures().is_some_and(|f| f.over_budget())
++        crate::cardmem::four_gb_mode() || crate::cardmem::figures().is_some_and(|f| f.over_budget())
+     })
+ }
+ 
+@@ -551,6 +553,7 @@ mod tests {
+         assert_eq!(select_block_size(None, card(0, GIB)), BLOCK);
+         assert_eq!(select_block_size(Some("32"), card(0, GIB)), BLOCK_COMPACT);
+         assert_eq!(select_block_size(None, card(14 * GIB, GIB)), BLOCK_STREAMING);
++        assert_eq!(select_block_size(None, card(3450 << 20, GIB)), BLOCK_ULTRA_COMPACT);
+         assert_eq!(select_block_size(None, card(7 * GIB, GIB)), BLOCK_COMPACT);
+         assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
+         assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);

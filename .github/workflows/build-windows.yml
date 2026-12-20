@@ -1,0 +1,53 @@
+name: Build VODKA 4GB VRAM (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'patches/**'
+      - '.github/workflows/build-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout patch kit
+        uses: actions/checkout@v4
+        with:
+          path: kit
+
+      - name: Clone skuza-oss/vodka at v0.8.1
+        run: |
+          git clone --no-checkout https://github.com/skuza-oss/vodka.git vodka
+          Push-Location vodka
+          git fetch origin da4549a766325faecbd58d7c0b830b1614d2b44b --depth 1
+          git checkout --force da4549a766325faecbd58d7c0b830b1614d2b44b
+          git apply --check ..\kit\patches\0001-4gb-vram-runner-profile.patch
+          git apply ..\kit\patches\0001-4gb-vram-runner-profile.patch
+          Pop-Location
+
+      - name: Run targeted unit tests
+        working-directory: vodka
+        run: |
+          cargo test -p larp-gpu --lib -- cardmem::tests mips::kept_limit_tests texheap::tests pager::tests::auto_category_target rt::prebuilt_tests::only_over_target rt::prebuilt_tests::transient_spares
+
+      - name: Build release runner
+        working-directory: vodka
+        run: cargo build --release -p larp
+
+      - name: Upload vodka.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-4gb-win64
+          path: |
+            vodka/target/release/vodka.exe
+            vodka/target/release/larp.exe
+            kit/scripts/launch-4gb-1080p.ps1
+          if-no-files-found: warn
